@@ -112,6 +112,7 @@ def init_db():
     for col, decl in [
         ("duplicate_count", "INTEGER DEFAULT 0"),
         ("first_seen_at", "INTEGER"),
+        ("incoming_mid", "TEXT"),
     ]:
         if col not in existing_cols:
             conn.execute(f"ALTER TABLE queue ADD COLUMN {col} {decl}")
@@ -142,6 +143,7 @@ def row_to_dict(row):
         "duplicateCount": row["duplicate_count"] or 0,
         "waitingMinutes": waiting_minutes,
         "slaBreached": waiting_minutes >= SLA_MINUTES and row["status"] == "pending",
+        "incomingMid": row["incoming_mid"],
     }
 
 
@@ -185,6 +187,37 @@ def send_to_messenger(psid, text):
         return False, "Meta API error " + str(e.code) + ": " + err_body
     except Exception as e:
         return False, "Request failed: " + str(e)
+
+
+REACTION_EMOJI = {
+    "love": "\u2764\ufe0f",
+    "like": "\U0001F44D",
+    "haha": "\U0001F602",
+    "wow": "\U0001F62E",
+    "sad": "\U0001F622",
+    "angry": "\U0001F620",
+}
+
+
+def send_sender_action(psid, action, payload=None):
+    """mark_seen / typing_on / typing_off / react / unreact.
+    Best-effort: failures here should never block the real reply from
+    being sendable, so callers should not treat this as fatal."""
+    if DEMO_MODE:
+        return True, "DEMO_MODE: sender action not actually sent."
+    body = {"recipient": {"id": psid}, "sender_action": action}
+    if payload:
+        body["payload"] = payload
+    url = "https://graph.facebook.com/v19.0/me/messages?access_token=" + PAGE_ACCESS_TOKEN
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return True, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        return False, e.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        return False, str(e)
 
 
 def verify_meta_signature(raw_body, signature_header):
@@ -235,9 +268,15 @@ def webhook_receive():
             sender_psid = messaging_event.get("sender", {}).get("id")
             message = messaging_event.get("message", {})
             text = message.get("text")
+            mid = message.get("mid")
             if not sender_psid or not text:
                 continue
             ts = now_ms()
+
+            # Act like a real person noticing the message right away:
+            # seen receipt + typing indicator. Best-effort, never blocks.
+            send_sender_action(sender_psid, "mark_seen")
+            send_sender_action(sender_psid, "typing_on")
 
             existing = find_existing_pending(db, sender_psid)
             if existing:
@@ -246,8 +285,8 @@ def webhook_receive():
                 merged_text = (existing["incoming_text"] or "") + "\n" + text
                 db.execute(
                     """UPDATE queue SET incoming_text=?, updated_at=?,
-                       duplicate_count=duplicate_count+1 WHERE id=?""",
-                    (merged_text, ts, existing["id"]),
+                       duplicate_count=duplicate_count+1, incoming_mid=? WHERE id=?""",
+                    (merged_text, ts, mid, existing["id"]),
                 )
                 continue
 
@@ -255,8 +294,8 @@ def webhook_receive():
             db.execute(
                 """INSERT INTO queue
                    (id, lead_name, lead_psid, platform, incoming_text, draft_reply,
-                    status, created_at, updated_at, demo, duplicate_count, first_seen_at)
-                   VALUES (?, ?, ?, 'Messenger', ?, ?, 'pending', ?, ?, ?, 0, ?)""",
+                    status, created_at, updated_at, demo, duplicate_count, first_seen_at, incoming_mid)
+                   VALUES (?, ?, ?, 'Messenger', ?, ?, 'pending', ?, ?, ?, 0, ?, ?)""",
                 (
                     item_id,
                     "Lead " + sender_psid[-4:],
@@ -267,6 +306,7 @@ def webhook_receive():
                     ts,
                     1 if DEMO_MODE else 0,
                     ts,
+                    mid,
                 ),
             )
             created += 1
@@ -339,6 +379,7 @@ def send_item(item_id):
     if not text:
         return jsonify({"ok": False, "error": "empty text"}), 400
 
+    send_sender_action(row["lead_psid"], "typing_off")
     ok, info = send_to_messenger(row["lead_psid"], text)
     ts = now_ms()
     if ok:
@@ -355,6 +396,38 @@ def send_item(item_id):
         )
         db.commit()
         return jsonify({"ok": False, "demo": DEMO_MODE, "error": info}), 502
+
+
+@app.route("/api/queue/<item_id>/react", methods=["POST"])
+def react_to_item(item_id):
+    """React to the lead's original message with an emoji, the way a real
+    Filipino Facebook Page admin would (love/like/haha/wow/sad/angry, or
+    pass a raw emoji directly in 'emoji'). Call with {"reaction": null}
+    or sender_action unreact to remove it."""
+    body = request.get_json(silent=True) or {}
+    reaction_name = body.get("reaction")
+    raw_emoji = body.get("emoji")
+
+    db = get_db()
+    row = db.execute("SELECT * FROM queue WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    if not row["incoming_mid"]:
+        return jsonify({"ok": False, "error": "no message id on file for this lead (older item, or demo data)"}), 400
+
+    if reaction_name is None and raw_emoji is None:
+        ok, info = send_sender_action(row["lead_psid"], "unreact", {"message_id": row["incoming_mid"]})
+    else:
+        emoji = raw_emoji or REACTION_EMOJI.get(reaction_name)
+        if not emoji:
+            return jsonify({"ok": False, "error": "unknown reaction, use one of: " + ", ".join(REACTION_EMOJI)}), 400
+        ok, info = send_sender_action(
+            row["lead_psid"], "react", {"message_id": row["incoming_mid"], "reaction": emoji}
+        )
+
+    if ok:
+        return jsonify({"ok": True, "demo": DEMO_MODE, "info": info})
+    return jsonify({"ok": False, "demo": DEMO_MODE, "error": info}), 502
 
 
 @app.route("/api/queue/<item_id>/delete", methods=["POST"])
