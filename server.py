@@ -32,6 +32,7 @@ from flask_cors import CORS
 try:
     import urllib.request
     import urllib.error
+    import urllib.parse
 except ImportError:
     urllib = None
 
@@ -113,9 +114,28 @@ def init_db():
         ("duplicate_count", "INTEGER DEFAULT 0"),
         ("first_seen_at", "INTEGER"),
         ("incoming_mid", "TEXT"),
+        ("source", "TEXT DEFAULT 'messenger_dm'"),
+        ("comment_id", "TEXT"),
+        ("post_id", "TEXT"),
+        ("pre_qualified_type", "TEXT"),
     ]:
         if col not in existing_cols:
             conn.execute(f"ALTER TABLE queue ADD COLUMN {col} {decl}")
+
+    # Separate small table tracking an in-progress rule-based auto-qualify
+    # conversation per lead (PSID), before a human-reviewed card ever
+    # gets created. This is intentionally NOT in the queue table so these
+    # in-progress exchanges never show up in the consultant's queue.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ai_state (
+            psid TEXT PRIMARY KEY,
+            stage INTEGER DEFAULT 0,
+            loan_type TEXT,
+            updated_at INTEGER
+        )
+        """
+    )
     conn.commit()
     conn.close()
 
@@ -144,6 +164,10 @@ def row_to_dict(row):
         "waitingMinutes": waiting_minutes,
         "slaBreached": waiting_minutes >= SLA_MINUTES and row["status"] == "pending",
         "incomingMid": row["incoming_mid"],
+        "source": row["source"] or "messenger_dm",
+        "commentId": row["comment_id"],
+        "postId": row["post_id"],
+        "preQualifiedType": row["pre_qualified_type"],
     }
 
 
@@ -156,21 +180,47 @@ def find_existing_pending(db, lead_psid):
     ).fetchone()
 
 
+def find_existing_pending_by_comment(db, comment_id):
+    if not comment_id:
+        return None
+    return db.execute(
+        "SELECT * FROM queue WHERE comment_id=? LIMIT 1",
+        (comment_id,),
+    ).fetchone()
+
+
 # ---------- Meta Messenger Send API ----------
-def send_to_messenger(psid, text):
+def send_to_messenger(text, psid=None, comment_id=None, post_id=None):
     """
-    Calls the real Meta Graph API Send endpoint.
-    Returns (ok: bool, info: str).
+    Calls the real Meta Graph API Send endpoint. Returns (ok, info_or_dict).
+    On success, info_or_dict is the parsed JSON response (includes
+    recipient_id and message_id) so callers can learn a lead's real PSID
+    the first time we reply to a comment, before they've ever DM'd us.
+
     In DEMO_MODE (no PAGE_ACCESS_TOKEN configured) this never actually
     calls Meta - it's a safe no-op so the rest of the system can be
     built and tested before real credentials exist.
+
+    Normal DM reply: pass psid (standard 24-hour messaging window).
+    First reply to someone who only commented/posted, not messaged yet:
+    pass comment_id or post_id instead (a "private reply", valid within
+    7 days of the comment/post, uses the same Send API endpoint).
     """
     if DEMO_MODE:
-        return True, "DEMO_MODE: no PAGE_ACCESS_TOKEN configured, nothing was actually sent to Meta."
+        return True, {"demo": True, "note": "DEMO_MODE: no PAGE_ACCESS_TOKEN configured, nothing was actually sent to Meta."}
+
+    if psid:
+        recipient = {"id": psid}
+    elif comment_id:
+        recipient = {"comment_id": comment_id}
+    elif post_id:
+        recipient = {"post_id": post_id}
+    else:
+        return False, {"error": "no recipient (psid/comment_id/post_id) provided"}
 
     url = "https://graph.facebook.com/v19.0/me/messages?access_token=" + PAGE_ACCESS_TOKEN
     payload = {
-        "recipient": {"id": psid},
+        "recipient": recipient,
         "message": {"text": text},
         "messaging_type": "RESPONSE",
     }
@@ -180,13 +230,100 @@ def send_to_messenger(psid, text):
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            body = resp.read().decode("utf-8")
+            body = json.loads(resp.read().decode("utf-8"))
             return True, body
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
-        return False, "Meta API error " + str(e.code) + ": " + err_body
+        return False, {"error": "Meta API error " + str(e.code) + ": " + err_body}
     except Exception as e:
-        return False, "Request failed: " + str(e)
+        return False, {"error": "Request failed: " + str(e)}
+
+
+def post_public_comment_reply(comment_id, text):
+    """Posts a reply visible to everyone under the original comment, the
+    way any Page admin can from the Facebook app itself. Used only for
+    short, generic acknowledgments that reveal no personal or financial
+    info, so a busy comment thread never looks ignored while the real,
+    detailed answer is still waiting for the consultant's approval
+    privately. Best effort: failures here never block the private reply
+    from being queued.
+    """
+    if DEMO_MODE:
+        return True, {"demo": True}
+    url = "https://graph.facebook.com/v19.0/" + comment_id + "/comments"
+    data = urllib.parse.urlencode({"message": text, "access_token": PAGE_ACCESS_TOKEN}).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return True, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return False, {"error": "Meta API error " + str(e.code) + ": " + e.read().decode("utf-8", errors="replace")}
+    except Exception as e:
+        return False, {"error": "Request failed: " + str(e)}
+
+
+AUTO_PUBLIC_ACK = os.environ.get("AUTO_PUBLIC_ACK", "true").strip().lower() != "false"
+
+PUBLIC_ACK_MESSAGES = [
+    "Hi po! Nakita na po namin ang comment niyo, sinagot na po namin kayo sa Messenger.",
+    "Salamat po sa comment! Pakicheck po ang inbox niyo, sinagutan na po namin kayo.",
+    "Hi po! Pakitingnan po ang Messenger niyo, meron po kayong bagong message mula sa amin.",
+]
+
+
+def pick_public_ack_message(seed):
+    idx = abs(hash(seed)) % len(PUBLIC_ACK_MESSAGES)
+    return PUBLIC_ACK_MESSAGES[idx]
+
+
+# ---------- Rule based auto qualify (no connected AI model; simple
+# keyword matching and a short fixed question sequence, same template
+# style as every other canned reply in this app) ----------
+AI_AUTO_QUALIFY = os.environ.get("AI_AUTO_QUALIFY", "true").strip().lower() != "false"
+AI_QUALIFY_MAX_STAGE = 2
+
+ESCALATE_KEYWORDS = [
+    "kausap", "ahente", "totoong tao", "customer service", "reklamo",
+    "agent", "human", "representative", "tawag", "call",
+]
+
+LOAN_TYPE_KEYWORDS = {
+    "titulo ng lupa": ["titulo", "lupa", "land title", "lot", "bakuran"],
+    "OR/CR ng sasakyan": ["or/cr", "or cr", "sasakyan", "kotse", "motor", "vehicle", "orcr"],
+    "personal loan": ["personal loan", "walang collateral", "payslip", "salary"],
+}
+
+
+def detect_loan_type(text):
+    lowered = (text or "").lower()
+    for loan_type, keywords in LOAN_TYPE_KEYWORDS.items():
+        for kw in keywords:
+            if kw in lowered:
+                return loan_type
+    return None
+
+
+def has_escalate_keyword(text):
+    lowered = (text or "").lower()
+    return any(kw in lowered for kw in ESCALATE_KEYWORDS)
+
+
+def get_ai_state(db, psid):
+    return db.execute("SELECT * FROM ai_state WHERE psid=?", (psid,)).fetchone()
+
+
+def set_ai_state(db, psid, stage, loan_type):
+    ts = now_ms()
+    db.execute(
+        """INSERT INTO ai_state (psid, stage, loan_type, updated_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT(psid) DO UPDATE SET stage=excluded.stage, loan_type=excluded.loan_type,
+           updated_at=excluded.updated_at""",
+        (psid, stage, loan_type, ts),
+    )
+
+
+def clear_ai_state(db, psid):
+    db.execute("DELETE FROM ai_state WHERE psid=?", (psid,))
 
 
 REACTION_EMOJI = {
@@ -290,12 +427,67 @@ def webhook_receive():
                 )
                 continue
 
+            # Rule based auto qualify: before handing a brand new lead
+            # straight to the consultant, ask one or two quick fixed
+            # questions to figure out what kind of loan they need. This is
+            # keyword matching, not a connected AI model, kept in a
+            # separate table so it never creates a visible card until the
+            # consultant is actually needed.
+            ai_state = get_ai_state(db, sender_psid) if AI_AUTO_QUALIFY else None
+            if AI_AUTO_QUALIFY and not ai_state and not has_escalate_keyword(text):
+                detected = detect_loan_type(text)
+                send_sender_action(sender_psid, "typing_on")
+                if detected:
+                    # They already told us the loan type in their first
+                    # message, skip straight to asking the amount.
+                    set_ai_state(db, sender_psid, 2, detected)
+                    send_to_messenger(
+                        "Salamat po! Para sa " + detected + ", magkano po ang kailangan niyong halaga, "
+                        "o ano po ang value ng property o sasakyan?",
+                        psid=sender_psid,
+                    )
+                else:
+                    set_ai_state(db, sender_psid, 1, None)
+                    send_to_messenger(
+                        "Hi po! Para matulungan po namin kayo agad, anong klase po ng loan ang "
+                        "kailangan niyo: sangla ng titulo ng lupa, OR/CR ng sasakyan, o personal loan po?",
+                        psid=sender_psid,
+                    )
+                continue
+
+            if AI_AUTO_QUALIFY and ai_state and ai_state["stage"] < AI_QUALIFY_MAX_STAGE and not has_escalate_keyword(text):
+                loan_type = ai_state["loan_type"] or detect_loan_type(text)
+                if ai_state["stage"] == 1 and not ai_state["loan_type"]:
+                    if not loan_type:
+                        # Could not understand it twice in a row, do not
+                        # loop forever asking the same thing, hand off.
+                        clear_ai_state(db, sender_psid)
+                    else:
+                        set_ai_state(db, sender_psid, 2, loan_type)
+                        send_sender_action(sender_psid, "typing_on")
+                        send_to_messenger(
+                            "Salamat po! Para sa " + loan_type + ", magkano po ang kailangan niyong "
+                            "halaga, o ano po ang value ng property o sasakyan?",
+                            psid=sender_psid,
+                        )
+                        continue
+
+            # Either AI auto qualify is off, this lead already finished
+            # its qualify questions, an escalate keyword was used, or it
+            # could not be classified: create the real card for the
+            # consultant now, carrying over whatever was learned so far.
+            final_loan_type = None
+            if ai_state:
+                final_loan_type = ai_state["loan_type"]
+                clear_ai_state(db, sender_psid)
+
             item_id = str(uuid.uuid4())
             db.execute(
                 """INSERT INTO queue
                    (id, lead_name, lead_psid, platform, incoming_text, draft_reply,
-                    status, created_at, updated_at, demo, duplicate_count, first_seen_at, incoming_mid)
-                   VALUES (?, ?, ?, 'Messenger', ?, ?, 'pending', ?, ?, ?, 0, ?, ?)""",
+                    status, created_at, updated_at, demo, duplicate_count, first_seen_at, incoming_mid,
+                    pre_qualified_type)
+                   VALUES (?, ?, ?, 'Messenger', ?, ?, 'pending', ?, ?, ?, 0, ?, ?, ?)""",
                 (
                     item_id,
                     "Lead " + sender_psid[-4:],
@@ -307,6 +499,58 @@ def webhook_receive():
                     1 if DEMO_MODE else 0,
                     ts,
                     mid,
+                    final_loan_type,
+                ),
+            )
+            created += 1
+
+        # Comments on your Page's posts arrive separately from DMs, as
+        # "feed" changes, not "messaging" events. A comment is NOT a
+        # message - replying to it needs a different Send API call (a
+        # "private reply" keyed by comment_id, valid 7 days from the
+        # comment), so these get their own lane into the same queue.
+        for change in entry.get("changes", []):
+            if change.get("field") != "feed":
+                continue
+            value = change.get("value", {})
+            if value.get("item") != "comment" or value.get("verb") != "add":
+                continue
+            comment_id = value.get("comment_id")
+            post_id = value.get("post_id")
+            commenter = value.get("from", {})
+            commenter_name = commenter.get("name") or "Unknown Commenter"
+            comment_text = value.get("message", "")
+            if not comment_id:
+                continue
+
+            if find_existing_pending_by_comment(db, comment_id):
+                continue  # webhook redelivery of a comment we already queued
+
+            if AUTO_PUBLIC_ACK:
+                # Best effort, generic, no personal or financial info, so
+                # the public thread never looks ignored while the real
+                # private answer waits for the consultant's approval.
+                post_public_comment_reply(comment_id, pick_public_ack_message(comment_id))
+
+            ts = now_ms()
+            item_id = str(uuid.uuid4())
+            db.execute(
+                """INSERT INTO queue
+                   (id, lead_name, lead_psid, platform, incoming_text, draft_reply,
+                    status, created_at, updated_at, demo, duplicate_count, first_seen_at,
+                    source, comment_id, post_id)
+                   VALUES (?, ?, NULL, 'Facebook Comment', ?, ?, 'pending', ?, ?, ?, 0, ?, 'comment', ?, ?)""",
+                (
+                    item_id,
+                    commenter_name,
+                    comment_text,
+                    "Hi po! Salamat sa inyong komento, pakisabi po ang karagdagang detalye para matulungan po namin kayo.",
+                    ts,
+                    ts,
+                    1 if DEMO_MODE else 0,
+                    ts,
+                    comment_id,
+                    post_id,
                 ),
             )
             created += 1
@@ -379,10 +623,26 @@ def send_item(item_id):
     if not text:
         return jsonify({"ok": False, "error": "empty text"}), 400
 
-    send_sender_action(row["lead_psid"], "typing_off")
-    ok, info = send_to_messenger(row["lead_psid"], text)
+    has_psid = bool(row["lead_psid"])
+    if has_psid:
+        send_sender_action(row["lead_psid"], "typing_off")
+        ok, info = send_to_messenger(text, psid=row["lead_psid"])
+    elif row["comment_id"]:
+        # First-ever contact with this lead: they only commented, never
+        # messaged us. This is a "private reply", valid within 7 days of
+        # their comment, and Meta hands back their real PSID on success
+        # so every message after this one can use the normal DM path.
+        ok, info = send_to_messenger(text, comment_id=row["comment_id"])
+    elif row["post_id"]:
+        ok, info = send_to_messenger(text, post_id=row["post_id"])
+    else:
+        return jsonify({"ok": False, "error": "no psid, comment_id, or post_id on file for this lead"}), 400
+
     ts = now_ms()
     if ok:
+        resolved_psid = info.get("recipient_id") if isinstance(info, dict) else None
+        if resolved_psid and not has_psid:
+            db.execute("UPDATE queue SET lead_psid=? WHERE id=?", (resolved_psid, item_id))
         db.execute(
             "UPDATE queue SET status='sent', sent_text=?, updated_at=?, demo=?, error=NULL WHERE id=?",
             (text, ts, 1 if DEMO_MODE else 0, item_id),
@@ -392,7 +652,7 @@ def send_item(item_id):
     else:
         db.execute(
             "UPDATE queue SET status='send_failed', updated_at=?, error=? WHERE id=?",
-            (ts, info, item_id),
+            (ts, json.dumps(info), item_id),
         )
         db.commit()
         return jsonify({"ok": False, "demo": DEMO_MODE, "error": info}), 502
